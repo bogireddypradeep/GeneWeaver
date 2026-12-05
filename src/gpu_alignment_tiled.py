@@ -1,15 +1,23 @@
+
 """
 GeneWeaver - Tiled GPU Smith-Waterman Alignment.
 
 Uses 16x16 OpenCL work-groups and tile-level anti-diagonal
 scheduling.
 
-Day 9 optimization:
+Day 9:
 - Reuses OpenCL device buffers between sequential calls.
 - Avoids repeated GPU buffer allocations.
 - Uses explicit host-to-device transfers.
 - Resets score and traceback buffers on the GPU.
 - Batches independent tiles into one kernel launch.
+
+Day 11:
+- Calculates the maximum score on the GPU.
+- Calculates the first row-major maximum coordinate on the GPU.
+- Uses a deterministic two-stage parallel reduction.
+- Transfers only the final score/index pair and traceback matrix.
+- Reuses GPU reduction buffers.
 """
 
 import numpy as np
@@ -21,9 +29,12 @@ from src.gpu_alignment import _get_opencl_resources
 
 
 TILE_SIZE = 16
+REDUCTION_SIZE = 256
 
 
 TILED_OPENCL_KERNEL = r"""
+#define REDUCTION_SIZE 256
+
 __kernel void smith_waterman_tile(
     __global const int *query,
     __global const int *reference,
@@ -62,8 +73,6 @@ __kernel void smith_waterman_tile(
 
             int substitution = 0;
 
-            // Only canonical DNA bases receive match/mismatch scores.
-            // Comparisons involving ambiguous bases score zero.
             if (q_base < 4 && r_base < 4) {
                 if (q_base == r_base) {
                     substitution = match_score;
@@ -112,6 +121,150 @@ __kernel void smith_waterman_tile(
         barrier(CLK_GLOBAL_MEM_FENCE);
     }
 }
+
+
+/*
+First reduction stage.
+
+Each workgroup processes 256 consecutive score entries.
+It finds the highest score and the smallest flattened
+index among entries with that score.
+*/
+__kernel void reduce_score_partials(
+    __global const int *scores,
+    __global int2 *partial_results,
+    const int total_cells
+)
+{
+    int lid = get_local_id(0);
+
+    int index =
+        (int)(get_group_id(0) * REDUCTION_SIZE + lid);
+
+    int best_score = (-2147483647 - 1);
+    int best_index = 2147483647;
+
+    if (index < total_cells) {
+        best_score = scores[index];
+        best_index = index;
+    }
+
+    __local int local_scores[REDUCTION_SIZE];
+    __local int local_indices[REDUCTION_SIZE];
+
+    local_scores[lid] = best_score;
+    local_indices[lid] = best_index;
+
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (int stride = REDUCTION_SIZE / 2;
+         stride > 0;
+         stride >>= 1) {
+
+        if (lid < stride) {
+            int other_score = local_scores[lid + stride];
+            int other_index = local_indices[lid + stride];
+
+            if (
+                other_score > local_scores[lid] ||
+                (
+                    other_score == local_scores[lid] &&
+                    other_index < local_indices[lid]
+                )
+            ) {
+                local_scores[lid] = other_score;
+                local_indices[lid] = other_index;
+            }
+        }
+
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (lid == 0) {
+        partial_results[get_group_id(0)] =
+            (int2)(
+                local_scores[0],
+                local_indices[0]
+            );
+    }
+}
+
+
+/*
+Second reduction stage.
+
+One workgroup combines all partial results.
+Each work-item processes multiple partial entries
+when the number of groups exceeds 256.
+*/
+__kernel void reduce_final_result(
+    __global const int2 *partial_results,
+    const int partial_count,
+    __global int2 *final_result
+)
+{
+    int lid = get_local_id(0);
+
+    int best_score = (-2147483647 - 1);
+    int best_index = 2147483647;
+
+    for (int i = lid;
+         i < partial_count;
+         i += REDUCTION_SIZE) {
+
+        int2 candidate = partial_results[i];
+
+        if (
+            candidate.x > best_score ||
+            (
+                candidate.x == best_score &&
+                candidate.y < best_index
+            )
+        ) {
+            best_score = candidate.x;
+            best_index = candidate.y;
+        }
+    }
+
+    __local int local_scores[REDUCTION_SIZE];
+    __local int local_indices[REDUCTION_SIZE];
+
+    local_scores[lid] = best_score;
+    local_indices[lid] = best_index;
+
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (int stride = REDUCTION_SIZE / 2;
+         stride > 0;
+         stride >>= 1) {
+
+        if (lid < stride) {
+            int other_score = local_scores[lid + stride];
+            int other_index = local_indices[lid + stride];
+
+            if (
+                other_score > local_scores[lid] ||
+                (
+                    other_score == local_scores[lid] &&
+                    other_index < local_indices[lid]
+                )
+            ) {
+                local_scores[lid] = other_score;
+                local_indices[lid] = other_index;
+            }
+        }
+
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (lid == 0) {
+        final_result[0] =
+            (int2)(
+                local_scores[0],
+                local_indices[0]
+            );
+    }
+}
 """
 
 
@@ -139,6 +292,8 @@ def _get_tiled_buffers(
     reference_bytes,
     score_bytes,
     traceback_bytes,
+    partial_bytes,
+    result_bytes,
 ):
     """
     Return reusable GPU buffers.
@@ -159,14 +314,20 @@ def _get_tiled_buffers(
     ):
         _TILED_BUFFER_CACHE = {
             "context": context,
+
             "query_buffer": None,
             "reference_buffer": None,
             "score_buffer": None,
             "traceback_buffer": None,
+            "partial_buffer": None,
+            "result_buffer": None,
+
             "query_capacity": 0,
             "reference_capacity": 0,
             "score_capacity": 0,
             "traceback_capacity": 0,
+            "partial_capacity": 0,
+            "result_capacity": 0,
         }
 
     cache = _TILED_BUFFER_CACHE
@@ -196,15 +357,34 @@ def _get_tiled_buffers(
             traceback_bytes,
             flags.READ_WRITE,
         ),
+        (
+            "partial_buffer",
+            "partial_capacity",
+            partial_bytes,
+            flags.READ_WRITE,
+        ),
+        (
+            "result_buffer",
+            "result_capacity",
+            result_bytes,
+            flags.READ_WRITE,
+        ),
     ]
 
-    for buffer_name, capacity_name, required_size, buffer_flags in buffer_specs:
+    for (
+        buffer_name,
+        capacity_name,
+        required_size,
+        buffer_flags,
+    ) in buffer_specs:
+
         if cache[capacity_name] < required_size:
             cache[buffer_name] = cl.Buffer(
                 context,
                 buffer_flags,
                 size=required_size,
             )
+
             cache[capacity_name] = required_size
 
     return (
@@ -212,6 +392,8 @@ def _get_tiled_buffers(
         cache["reference_buffer"],
         cache["score_buffer"],
         cache["traceback_buffer"],
+        cache["partial_buffer"],
+        cache["result_buffer"],
     )
 
 
@@ -225,8 +407,10 @@ def smith_waterman_gpu_tiled(
     """
     Perform tiled Smith-Waterman alignment on an OpenCL GPU.
 
-    Reuses GPU buffers between sequential calls and batches
-    independent tiles into one kernel launch per tile diagonal.
+    Uses reusable GPU buffers and a two-stage GPU reduction
+    to find the maximum score and its first row-major index.
+
+    Traceback reconstruction remains on the CPU.
     """
 
     query = validate_dna_sequence(query, "Query")
@@ -243,7 +427,7 @@ def smith_waterman_gpu_tiled(
             gap_penalty,
         )
 
-    opencl, context, queue, _, device = _get_opencl_resources()
+    opencl, context, queue, _, _ = _get_opencl_resources()
 
     query_length = len(query)
     reference_length = len(reference)
@@ -268,10 +452,12 @@ def smith_waterman_gpu_tiled(
     rows = query_length + 1
     cols = reference_length + 1
 
-    scores = np.empty(
-        (rows, cols),
-        dtype=np.int32,
-    )
+    total_cells = rows * cols
+
+    if total_cells > np.iinfo(np.int32).max:
+        raise ValueError(
+            "Alignment matrix is too large for int32 indexing."
+        )
 
     traceback = np.empty(
         (rows, cols),
@@ -280,20 +466,42 @@ def smith_waterman_gpu_tiled(
 
     query_bytes = query_codes.nbytes
     reference_bytes = reference_codes.nbytes
-    score_bytes = scores.nbytes
+
+    score_bytes = (
+        total_cells * np.dtype(np.int32).itemsize
+    )
+
     traceback_bytes = traceback.nbytes
+
+    partial_count = (
+        total_cells + REDUCTION_SIZE - 1
+    ) // REDUCTION_SIZE
+
+    partial_bytes = (
+        partial_count
+        * 2
+        * np.dtype(np.int32).itemsize
+    )
+
+    result_bytes = (
+        2 * np.dtype(np.int32).itemsize
+    )
 
     (
         query_buffer,
         reference_buffer,
         score_buffer,
         traceback_buffer,
+        partial_buffer,
+        result_buffer,
     ) = _get_tiled_buffers(
         context,
         query_bytes,
         reference_bytes,
         score_bytes,
         traceback_bytes,
+        partial_bytes,
+        result_bytes,
     )
 
     # Transfer input sequences to the GPU.
@@ -309,7 +517,7 @@ def smith_waterman_gpu_tiled(
         reference_codes,
     )
 
-    # Reset the active portions of the GPU matrices.
+    # Reset active GPU matrices.
     opencl.enqueue_fill_buffer(
         queue,
         score_buffer,
@@ -327,7 +535,11 @@ def smith_waterman_gpu_tiled(
     )
 
     program = _get_tiled_program(context)
-    kernel = cl.Kernel(program, "smith_waterman_tile")
+
+    kernel = cl.Kernel(
+        program,
+        "smith_waterman_tile",
+    )
 
     tile_rows = (
         query_length + TILE_SIZE - 1
@@ -385,11 +597,54 @@ def smith_waterman_gpu_tiled(
             local_size,
         )
 
-    # Copy completed matrices back to the host.
+    # First reduction: calculate one result per workgroup.
+    partial_kernel = cl.Kernel(
+        program,
+        "reduce_score_partials",
+    )
+
+    partial_kernel.set_args(
+        score_buffer,
+        partial_buffer,
+        np.int32(total_cells),
+    )
+
+    opencl.enqueue_nd_range_kernel(
+        queue,
+        partial_kernel,
+        (partial_count * REDUCTION_SIZE,),
+        (REDUCTION_SIZE,),
+    )
+
+    # Second reduction: calculate the global maximum and index.
+    final_kernel = cl.Kernel(
+        program,
+        "reduce_final_result",
+    )
+
+    final_kernel.set_args(
+        partial_buffer,
+        np.int32(partial_count),
+        result_buffer,
+    )
+
+    opencl.enqueue_nd_range_kernel(
+        queue,
+        final_kernel,
+        (REDUCTION_SIZE,),
+        (REDUCTION_SIZE,),
+    )
+
+    # Download only the final score/index pair and traceback.
+    result_pair = np.empty(
+        2,
+        dtype=np.int32,
+    )
+
     opencl.enqueue_copy(
         queue,
-        scores,
-        score_buffer,
+        result_pair,
+        result_buffer,
     )
 
     opencl.enqueue_copy(
@@ -400,7 +655,8 @@ def smith_waterman_gpu_tiled(
 
     queue.finish()
 
-    max_score = int(np.max(scores))
+    max_score = int(result_pair[0])
+    flat_index = int(result_pair[1])
 
     if max_score == 0:
         return AlignmentResult(
@@ -413,8 +669,7 @@ def smith_waterman_gpu_tiled(
             reference_end=0,
         )
 
-    # Preserve CPU row-major first-maximum behavior.
-    flat_index = int(np.argmax(scores))
+    # Convert the flattened row-major index into coordinates.
     max_i, max_j = divmod(flat_index, cols)
 
     aligned_query = []

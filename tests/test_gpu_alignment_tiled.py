@@ -80,3 +80,30 @@ def test_tiled_gpu_random_sequences(
     assert smith_waterman_gpu_tiled(
         query, reference
     ) == smith_waterman(query, reference)
+
+
+def test_tiled_gpu_preserves_first_maximum():
+    query = "ACGTACGT"
+    reference = "ACGTACGT" + "T" * 260 + "ACGTACGT"
+
+    cpu_result = smith_waterman(query, reference)
+    gpu_result = smith_waterman_gpu_tiled(query, reference)
+
+    assert gpu_result == cpu_result
+    assert gpu_result.score == 16
+    assert gpu_result.reference_start == 0
+    assert gpu_result.reference_end == 8
+
+
+
+def test_tiled_gpu_zero_score_alignment():
+    query = "AAAA"
+    reference = "TTTT"
+
+    cpu_result = smith_waterman(query, reference)
+    gpu_result = smith_waterman_gpu_tiled(query, reference)
+
+    assert gpu_result == cpu_result
+    assert gpu_result.score == 0
+    assert gpu_result.aligned_query == ""
+    assert gpu_result.aligned_reference == ""
