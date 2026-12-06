@@ -1,158 +1,244 @@
+
 # GeneWeaver – GPU Performance Analysis
 
-## Day 10: GPU Performance Profiling and Bottleneck Analysis
+## 1. Overview
 
-### 1. Objective
+This document records GPU profiling, optimization experiments, and performance measurements for GeneWeaver's Smith-Waterman sequence alignment engine.
 
-The objective of Day 10 was to profile the tiled GPU Smith–Waterman implementation, measure individual execution stages, compare CPU and GPU performance, and identify the major performance bottlenecks.
+Hardware:
+- CPU: Intel Core i5-1235U
+- GPU: Intel Iris Xe Graphics
+- OpenCL: OpenCL 3.0 NEO
+- GPU compute units: 80
+- GPU local memory: 64 KB
+- Maximum work-group size: 512
 
-The analysis uses the Intel Iris Xe integrated GPU and the existing Numba-optimized CPU implementation.
+The CPU implementation uses Numba-optimized Smith-Waterman alignment. GPU implementations use OpenCL.
 
-### 2. Hardware and Software Environment
+## 2. Baseline GPU Performance
 
-| Component | Configuration |
-|---|---|
-| Processor | Intel Core i5-1235U |
-| GPU | Intel Iris Xe Graphics |
-| OpenCL platform | Intel OpenCL |
-| OpenCL version | OpenCL 3.0 NEO |
-| Graphics driver | 31.0.101.4255 |
-| Operating system | Windows 11 64-bit |
-| GPU programming framework | PyOpenCL |
-| CPU optimization | Numba JIT |
-| GPU tile size | 16 × 16 |
+The original GPU implementation uses anti-diagonal parallel execution.
 
-### 3. Profiling Methodology
+The tiled GPU implementation uses 16x16 tiles to improve memory locality and reduce global synchronization overhead.
 
-A standalone profiling script, `benchmarks/profile_gpu_stages.py`, was developed.
+### Day 11 benchmark
 
-The profiler uses a separate OpenCL command queue with profiling enabled. This allows individual GPU command execution times to be collected using OpenCL event timestamps without modifying the production GPU implementation.
+End-to-end execution time:
 
-The following stages were measured:
-
-- **Prepare:** Sequence encoding and host-side data preparation.
-- **H2D:** Host-to-device sequence transfers.
-- **Buffer:** GPU buffer initialization and reset operations.
-- **Kernel:** Sum of individual tiled GPU kernel execution durations.
-- **Kernel span:** Time from the first kernel event start to the last kernel event completion, including gaps between kernel executions.
-- **D2H:** Device-to-host score and traceback matrix transfers.
-- **Traceback:** CPU-side maximum-score identification and alignment reconstruction.
-- **Command interval:** Wall-clock interval covering GPU command submission and synchronization, starting immediately before the first H2D enqueue and ending after `queue.finish()`.
-
-Each profiling measurement represents the median of five runs after GPU warm-up.
-
-CPU and full GPU function timings were also measured using the same deterministic sequence generator and sequence lengths.
-
-### 4. GPU Stage Profiling Results
-
-All timings are in milliseconds.
-
-| Length | Prepare | H2D | Buffer | Kernel | Kernel span | D2H | Traceback | Command interval |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 100 | 0.058 | 0.007 | 0.007 | 0.294 | 0.308 | 0.007 | 0.216 | 5.908 |
-| 250 | 0.097 | 0.007 | 0.012 | 0.731 | 0.765 | 0.013 | 0.481 | 11.727 |
-| 500 | 0.175 | 0.008 | 0.029 | 1.557 | 1.627 | 0.027 | 1.142 | 22.611 |
-| 1000 | 0.332 | 0.008 | 0.100 | 3.528 | 3.746 | 0.160 | 4.062 | 42.161 |
-| 2000 | 0.709 | 0.009 | 0.653 | 10.939 | 11.382 | 1.775 | 17.642 | 92.503 |
-
-**Important measurement note:** The command interval is not the full GPU function runtime. It excludes sequence preparation, buffer retrieval, program/kernel creation, and CPU traceback reconstruction. The individual event durations are device-side measurements, while the command interval includes host submission and synchronization overhead.
-
-### 5. CPU vs Full GPU Performance
-
-The following table compares the median wall-clock execution time of the complete CPU and GPU alignment functions.
-
-| Sequence Length | CPU (ms) | Full GPU (ms) | GPU Slowdown |
+| Sequence length | CPU (ms) | Original GPU (ms) | Tiled GPU 16x16 (ms) |
 |---:|---:|---:|---:|
-| 100 | 0.132 | 4.118 | 31.2× |
-| 250 | 0.712 | 9.379 | 13.2× |
-| 500 | 2.573 | 17.617 | 6.8× |
-| 1000 | 9.656 | 36.383 | 3.8× |
-| 2000 | 40.909 | 81.243 | 2.0× |
+| 100 | 0.093 | 27.058 | 3.175 |
+| 250 | 0.497 | 65.806 | 6.461 |
+| 500 | 1.748 | 135.769 | 12.820 |
+| 1,000 | 5.847 | 257.593 | 20.953 |
+| 2,000 | 22.966 | 518.960 | 47.051 |
 
-Both implementations used the same input sequences. CPU timings include the complete `smith_waterman()` call, and GPU timings include the complete `smith_waterman_gpu_tiled()` call.
+The tiled implementation substantially reduced GPU execution time compared with the original anti-diagonal implementation.
 
-### 6. GPU Kernel Launch Analysis
+However, CPU execution remained faster at all tested sequence lengths.
 
-The tiled implementation uses 16 × 16 workgroups and schedules tile anti-diagonals.
+## 3. GPU Memory Transfer Optimization – Day 11
 
-For square sequences, the number of tile anti-diagonal kernel launches is:
+The original reduction approach transferred the complete score matrix to the host for maximum-score identification.
 
-`2 × ceil(sequence_length / 16) - 1`
+Day 11 introduced two-stage GPU parallel reduction:
 
-| Sequence Length | Tile Anti-diagonal Launches |
-|---:|---:|
-| 100 | 13 |
-| 250 | 31 |
-| 500 | 63 |
-| 1000 | 125 |
-| 2000 | 249 |
+1. `reduce_score_partials`
+2. `reduce_final_result`
 
-Tiled scheduling reduces the number of kernel launches compared with the original cell-level anti-diagonal implementation. However, synchronization between dependent tile anti-diagonals still introduces execution overhead.
+Each workgroup processes 256 score entries.
 
-### 7. Identified Performance Bottlenecks
+The first stage calculates partial maximum scores and their indices. The second stage combines the partial results and identifies the final maximum.
 
-#### 7.1 Kernel Launch and Synchronization Overhead
+### Transfer optimization
 
-The tiled GPU implementation requires multiple sequential kernel launches. Each tile anti-diagonal depends on the completion of preceding anti-diagonals.
+For sequence length 2,000:
 
-This creates scheduling and synchronization overhead, particularly for smaller sequences.
+| Transfer approach | Data transferred |
+|---|---:|
+| Previous approach | 20,020,005 bytes |
+| Optimized approach | 4,004,009 bytes |
 
-#### 7.2 GPU Buffer Operations
+This represents approximately 80% less output transfer data.
 
-Buffer initialization and reset operations become more expensive as the alignment matrix grows.
+The optimized implementation also uses reusable GPU buffers for query, reference, score, traceback, partial reduction, and final result data.
 
-At sequence length 2000, buffer operations take 0.653 ms in the profiling measurements.
+## 4. GPU Kernel Profiling – Day 12
 
-#### 7.3 Device-to-Host Transfers
+The GPU profiler measures execution stages separately, including:
+- Host preparation
+- Host-to-device transfer
+- Buffer initialization
+- Kernel execution
+- Kernel execution span
+- Total profiled execution
 
-The GPU must transfer the score and traceback matrices back to host memory.
+The profiler uses an OpenCL profiling-enabled command queue.
 
-D2H transfer time increases to 1.775 ms at sequence length 2000.
+### Local-memory optimization
 
-#### 7.4 CPU Traceback Reconstruction
+The 16x16 tiled kernel was modified to calculate tile scores in local memory.
 
-The GPU calculates alignment scores and traceback directions, but the final alignment is reconstructed on the CPU.
+Implementation characteristics:
+- Local score storage: `__local int tile_scores[17][17]`
+- Tile dimensions: 16x16
+- Local anti-diagonal computation
+- Synchronization barriers between anti-diagonals
+- Global-memory writeback after tile computation
 
-At sequence length 2000, traceback reconstruction takes 17.642 ms, making it an important component of total execution time.
+At sequence length 2,000:
 
-#### 7.5 Integrated GPU Hardware
+| Metric | Before | After |
+|---|---:|---:|
+| Kernel execution | 11.992 ms | 10.177 ms |
+| Kernel execution span | 12.483 ms | 10.751 ms |
 
-The Intel Iris Xe is an integrated GPU that shares system memory with the CPU. The overhead of command submission, synchronization, and data movement can reduce the benefits of GPU parallelism for this workload.
+Kernel execution time decreased by approximately 15.1%.
 
-### 8. Performance Analysis
+However, end-to-end performance did not improve consistently. This demonstrates that faster kernel execution does not necessarily produce faster complete application execution.
 
-The optimized CPU implementation remains faster than the tiled GPU implementation for every tested sequence length.
+## 5. Experimental 16x32 GPU Tile
 
-However, the relative performance gap decreases as sequence length increases:
+A separate experimental implementation was created:
 
-- At length 100, GPU execution is approximately 31.2 times slower.
-- At length 500, GPU execution is approximately 6.8 times slower.
-- At length 1000, GPU execution is approximately 3.8 times slower.
-- At length 2000, GPU execution is approximately 2 times slower.
+`src/gpu_alignment_tiled_32.py`
 
-This indicates that GPU performance becomes more competitive as the workload grows, but the current implementation does not outperform the Numba CPU implementation on the tested hardware.
+Its configuration:
+- Tile rows: 16
+- Tile columns: 32
+- Workgroup size: 512 work-items
+- Local score storage: 17x33 integers
+- Local anti-diagonal iterations: 47
+- Two-stage GPU reduction
+- Separate program and buffer caches
 
-### 9. Potential Future Optimizations
+The implementation was designed to reduce the number of tile-level global synchronization stages.
 
-The profiling results suggest several possible optimization directions:
+The original 16x16 implementation remains unchanged.
 
-1. Reduce the number of kernel launches through improved tile scheduling.
-2. Investigate more efficient GPU-side traceback reconstruction.
-3. Reduce unnecessary device-to-host data transfers.
-4. Optimize buffer initialization and memory management.
-5. Evaluate larger tile sizes and alternative workgroup configurations.
-6. Investigate a hybrid CPU-GPU strategy that assigns workloads according to sequence length.
+### Correctness verification
 
-These are future optimization opportunities, not changes implemented during Day 10.
+Test file:
 
-### 10. Conclusion
+`tests/test_gpu_alignment_tiled_32.py`
 
-Day 10 established a profiling workflow for GeneWeaver's tiled GPU Smith–Waterman implementation.
+Results:
+- 26 tests passed.
+- Basic and edge-case alignment verified.
+- Randomized sequences verified.
+- Custom scoring verified.
+- Ambiguous DNA bases verified.
+- Deterministic maximum selection verified.
+- Zero-score alignment verified.
+- Empty-sequence validation verified.
 
-The profiler measures host-to-device transfers, GPU buffer operations, kernel execution, device-to-host transfers, and CPU traceback reconstruction.
+All tested results matched the CPU implementation.
 
-The measurements confirm that the GPU implementation is functionally correct but remains slower than the optimized CPU implementation on the Intel Iris Xe platform.
+## 6. Day 12 Tile-Size Benchmark
 
-The results provide a measurable foundation for future GPU optimization work and help identify where execution time is being spent.
+Benchmark file:
 
-**Day 10 Status:** GPU profiling completed, CPU/GPU comparison completed, and performance bottlenecks identified.
+`benchmarks/benchmark_cpu_gpu_tile_sizes.py`
+
+Compared implementations:
+1. CPU baseline
+2. Original anti-diagonal GPU
+3. Tiled GPU 16x16
+4. Experimental tiled GPU 16x32
+
+Methodology:
+- Sequence lengths: 100, 250, 500, 1,000, and 2,000.
+- Five measurements per implementation.
+- Median end-to-end execution time.
+- Identical input sequences across implementations.
+- One warmup call per implementation.
+- Complete alignment-result comparison against the CPU result.
+
+### Benchmark Run 1
+
+| Length | CPU (ms) | Original GPU (ms) | GPU 16x16 (ms) | GPU 16x32 (ms) | 16x32 speedup |
+|---:|---:|---:|---:|---:|---:|
+| 100 | 0.087 | 26.124 | 3.106 | 2.636 | 1.18x |
+| 250 | 0.417 | 68.324 | 6.046 | 4.809 | 1.26x |
+| 500 | 1.612 | 132.406 | 11.231 | 8.433 | 1.33x |
+| 1,000 | 6.137 | 288.679 | 22.486 | 19.902 | 1.13x |
+| 2,000 | 27.929 | 615.412 | 51.134 | 41.192 | 1.24x |
+
+### Benchmark Run 2
+
+| Length | CPU (ms) | Original GPU (ms) | GPU 16x16 (ms) | GPU 16x32 (ms) | 16x32 speedup |
+|---:|---:|---:|---:|---:|---:|
+| 100 | 0.119 | 27.575 | 3.357 | 2.736 | 1.23x |
+| 250 | 0.522 | 65.322 | 7.018 | 5.150 | 1.36x |
+| 500 | 1.527 | 131.672 | 11.943 | 8.709 | 1.37x |
+| 1,000 | 5.797 | 262.541 | 21.397 | 17.618 | 1.21x |
+| 2,000 | 22.705 | 515.680 | 44.563 | 36.571 | 1.22x |
+
+### Results
+
+The experimental 16x32 implementation was faster than 16x16 in all ten comparisons across both runs.
+
+Observed speedup range:
+
+- Minimum: 1.13x
+- Maximum: 1.37x
+
+At sequence length 2,000, the second run measured:
+- 16x16: 44.563 ms
+- 16x32: 36.571 ms
+
+This is approximately an 18% reduction in end-to-end execution time.
+
+The CPU implementation remained faster than both tiled GPU implementations at every tested sequence length.
+
+## 7. Performance Interpretation
+
+The 16x32 implementation shows a consistent improvement over the 16x16 implementation in the two benchmark runs.
+
+However:
+- The benchmark covers only five sequence lengths.
+- The measurements were taken on one Intel Iris Xe system.
+- Only two benchmark runs have been completed.
+- End-to-end latency includes host processing, memory transfers, kernel launches, GPU synchronization, and traceback.
+- The GPU implementations have not yet demonstrated an end-to-end speed advantage over the CPU baseline.
+
+The results support further investigation of the 16x32 configuration but do not establish that it is optimal for all sequence lengths or hardware.
+
+## 8. Current Optimization Status
+
+| Component | Status |
+|---|---|
+| CPU Numba baseline | Implemented |
+| Original OpenCL GPU alignment | Implemented |
+| 16x16 tiled GPU | Implemented |
+| GPU reusable buffers | Implemented |
+| Two-stage GPU reduction | Implemented |
+| Local-memory 16x16 experiment | Implemented |
+| Experimental 16x32 tiled GPU | Implemented |
+| 16x32 correctness tests | 26 passed |
+| Tile-size benchmark | Completed twice |
+| 16x32 production promotion | Pending further validation |
+
+## 9. Next Optimization Directions
+
+Potential future work:
+1. Repeat tile-size benchmarks under controlled conditions.
+2. Investigate workgroup occupancy and local-memory utilization.
+3. Explore additional tile dimensions.
+4. Reduce kernel launch and host-side overhead.
+5. Evaluate performance on larger sequences.
+6. Compare performance across different OpenCL devices.
+
+The production implementation should only change after correctness, reproducibility, and end-to-end performance have been evaluated.
+
+## 10. Conclusion
+
+Day 12 investigated local-memory optimization and larger GPU tile dimensions.
+
+The local-memory experiment improved measured kernel execution time, but did not consistently improve end-to-end performance.
+
+The separate 16x32 implementation passed all 26 correctness tests and outperformed the 16x16 implementation in both benchmark runs.
+
+This makes 16x32 a promising optimization candidate. Further validation is required before replacing the existing implementation.
+
+The CPU implementation remains the fastest measured option on the current hardware.
