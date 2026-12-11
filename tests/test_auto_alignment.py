@@ -21,22 +21,24 @@ def test_auto_uses_cpu_for_small_matrix(monkeypatch):
         fail_if_gpu_called,
     )
 
-    query = "ACGT"
-    reference = "ACGT"
-
     result = auto_alignment.smith_waterman_auto(
-        query,
-        reference,
+        "ACGT",
+        "ACGT",
     )
 
-    assert result == smith_waterman(query, reference)
+    assert result == smith_waterman("ACGT", "ACGT")
 
 
-def test_auto_uses_gpu_at_threshold(monkeypatch):
+def test_auto_uses_gpu_when_both_thresholds_are_met(monkeypatch):
     monkeypatch.setattr(
         auto_alignment,
         "GPU_32_MIN_CELLS",
         100,
+    )
+    monkeypatch.setattr(
+        auto_alignment,
+        "GPU_32_MIN_SHORTER_SEQUENCE",
+        5,
     )
 
     expected = smith_waterman("A" * 9, "A" * 9)
@@ -58,6 +60,40 @@ def test_auto_uses_gpu_at_threshold(monkeypatch):
     assert result == expected
 
 
+def test_auto_uses_cpu_when_shorter_sequence_is_too_small(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        auto_alignment,
+        "GPU_32_MIN_CELLS",
+        100,
+    )
+    monkeypatch.setattr(
+        auto_alignment,
+        "GPU_32_MIN_SHORTER_SEQUENCE",
+        10,
+    )
+
+    def fail_if_gpu_called(*args, **kwargs):
+        raise AssertionError("GPU should not be called")
+
+    monkeypatch.setattr(
+        auto_alignment,
+        "smith_waterman_gpu_tiled_32",
+        fail_if_gpu_called,
+    )
+
+    query = "A" * 9
+    reference = "A" * 99
+
+    result = auto_alignment.smith_waterman_auto(
+        query,
+        reference,
+    )
+
+    assert result == smith_waterman(query, reference)
+
+
 def test_auto_uses_matrix_size_for_asymmetric_sequences(
     monkeypatch,
 ):
@@ -65,6 +101,11 @@ def test_auto_uses_matrix_size_for_asymmetric_sequences(
         auto_alignment,
         "GPU_32_MIN_CELLS",
         100,
+    )
+    monkeypatch.setattr(
+        auto_alignment,
+        "GPU_32_MIN_SHORTER_SEQUENCE",
+        4,
     )
 
     expected = smith_waterman("A" * 19, "A" * 4)
@@ -83,7 +124,6 @@ def test_auto_uses_matrix_size_for_asymmetric_sequences(
         "A" * 4,
     )
 
-    # (19 + 1) * (4 + 1) = 100 cells.
     assert result == expected
 
 
@@ -93,6 +133,11 @@ def test_auto_falls_back_to_cpu_when_gpu_fails(
     monkeypatch.setattr(
         auto_alignment,
         "GPU_32_MIN_CELLS",
+        1,
+    )
+    monkeypatch.setattr(
+        auto_alignment,
+        "GPU_32_MIN_SHORTER_SEQUENCE",
         1,
     )
 
@@ -120,6 +165,11 @@ def test_auto_preserves_custom_scoring(monkeypatch):
     monkeypatch.setattr(
         auto_alignment,
         "GPU_32_MIN_CELLS",
+        1,
+    )
+    monkeypatch.setattr(
+        auto_alignment,
+        "GPU_32_MIN_SHORTER_SEQUENCE",
         1,
     )
 
@@ -169,6 +219,11 @@ def test_auto_does_not_hide_invalid_sequence_errors(
     monkeypatch.setattr(
         auto_alignment,
         "GPU_32_MIN_CELLS",
+        1,
+    )
+    monkeypatch.setattr(
+        auto_alignment,
+        "GPU_32_MIN_SHORTER_SEQUENCE",
         1,
     )
 

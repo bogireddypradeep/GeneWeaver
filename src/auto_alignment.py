@@ -2,21 +2,21 @@
 """
 GeneWeaver - Automatic CPU/GPU Smith-Waterman Dispatcher.
 
-Selects CPU or experimental GPU 16x32 alignment based
-on the alignment matrix size.
+Selects CPU or experimental GPU 16x32 alignment using:
+- Alignment matrix size
+- Length of the shorter sequence
 
-The initial threshold is based on Day 14 benchmarks
-on Intel Iris Xe hardware and is provisional.
+The thresholds are provisional and based on Day 16
+benchmarks on Intel Iris Xe hardware.
 """
 
 from src.alignment import AlignmentResult, smith_waterman
 from src.gpu_alignment_tiled_32 import smith_waterman_gpu_tiled_32
 
 
-# Initial threshold based on approximately 3500 x 3500
-# sequence benchmarks from Day 14.
-# This threshold is hardware-specific and provisional.
-GPU_32_MIN_CELLS = 12_257_001
+# Conservative GPU dispatch thresholds.
+GPU_32_MIN_CELLS = 25_000_000
+GPU_32_MIN_SHORTER_SEQUENCE = 2_500
 
 
 def smith_waterman_auto(
@@ -29,18 +29,31 @@ def smith_waterman_auto(
     """
     Automatically select CPU or GPU 16x32 alignment.
 
-    Small matrices use the optimized CPU implementation.
-    Large matrices attempt the experimental GPU 16x32 implementation.
+    Use the CPU when:
+    - The alignment matrix is below the cell threshold.
+    - The shorter sequence is below the minimum length.
+
+    Otherwise, attempt GPU alignment.
 
     If GPU initialization or execution fails with RuntimeError,
-    the CPU implementation is used as a fallback.
+    fall back to the CPU implementation.
     """
 
     matrix_cells = (
         (len(query) + 1) * (len(reference) + 1)
     )
 
-    if matrix_cells < GPU_32_MIN_CELLS:
+    shorter_sequence = min(
+        len(query),
+        len(reference),
+    )
+
+    use_gpu = (
+        matrix_cells >= GPU_32_MIN_CELLS
+        and shorter_sequence >= GPU_32_MIN_SHORTER_SEQUENCE
+    )
+
+    if not use_gpu:
         return smith_waterman(
             query,
             reference,
