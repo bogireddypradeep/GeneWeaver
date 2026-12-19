@@ -1,0 +1,5 @@
+numpy==2.5.5
+numba==0.68.1
+pyopencl==2026.1.5
+biopython==1.88
+pytest==9.2.0
