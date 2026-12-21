@@ -142,6 +142,31 @@ When both conditions are satisfied, the 16×32 GPU implementation is selected. O
 
 These thresholds were experimentally evaluated on the development hardware and are not universal GPU performance settings.
 
+## Performance Results
+
+The following results were measured on an Intel Core i5-1235U system with Intel Iris Xe Graphics using OpenCL.
+
+Benchmark methodology:
+- 15 repetitions per implementation.
+- Randomized execution order.
+- Median execution time reported.
+- CPU, GPU 16×32, and automatic dispatcher compared.
+- Exact alignment correctness verified.
+
+| Sequence dimensions | CPU (ms) | GPU 16×32 (ms) | AUTO (ms) | AUTO backend |
+|---|---:|---:|---:|---|
+| 5000 × 5000 | 248.054 | 192.329 | 188.844 | GPU |
+| 3000 × 8333 | 252.638 | 186.793 | 187.096 | GPU |
+| 1000 × 25000 | 254.229 | 270.350 | 251.607 | CPU |
+
+The GPU implementation performed better for the two tested balanced and moderately asymmetric workloads. The CPU implementation performed better for the highly asymmetric workload.
+
+These measurements are specific to the development hardware and benchmark conditions. They should not be interpreted as universal performance guarantees.
+
+### Benchmark Performance Graph
+
+![GeneWeaver CPU and GPU benchmark comparison](docs/images/geneweaver_cpu_gpu_benchmark.png)
+
 ## Limitations
 
 - GPU acceleration depends on compatible OpenCL hardware and drivers.
