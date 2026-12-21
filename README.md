@@ -5,6 +5,13 @@ GeneWeaver is a Python-based DNA sequence alignment engine that implements the S
 
 The project focuses on optimizing DNA sequence alignment through CPU compilation, GPU parallelization, tiled computation, memory reuse, and automatic CPU/GPU backend selection.
 
+## Live Demo
+
+**Try GeneWeaver online:**  
+https://geneweaver-aapxftqflbeqzji6mjhhot.streamlit.app
+
+The public Streamlit deployment provides DNA sequence alignment using the CPU (Numba) backend. GPU acceleration remains available in compatible local environments.
+
 ## Features
 
 - Smith–Waterman local DNA sequence alignment.
