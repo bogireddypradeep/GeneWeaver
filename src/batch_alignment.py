@@ -1,3 +1,4 @@
+
 """
 GeneWeaver - Batch DNA Sequence Alignment
 
@@ -6,7 +7,7 @@ using the automatic CPU/GPU Smith-Waterman dispatcher.
 """
 
 from dataclasses import dataclass
-from typing import List
+from typing import Dict, List
 
 from src.alignment import AlignmentResult
 from src.auto_alignment import smith_waterman_auto
@@ -22,18 +23,16 @@ class BatchAlignmentResult:
     alignment: AlignmentResult
 
 
-def batch_align_fasta(
+def batch_align_sequences(
     reference: str,
-    fasta_path: str,
+    sequences: Dict[str, str],
     match_score: int = 2,
     mismatch_score: int = -1,
     gap_penalty: int = -2,
 ) -> List[BatchAlignmentResult]:
-    """Align every FASTA sequence against a reference."""
+    """Align already-parsed query sequences against a reference."""
 
     reference = validate_dna_sequence(reference, "Reference")
-
-    sequences = parse_fasta(fasta_path)
 
     results = []
 
@@ -59,3 +58,23 @@ def batch_align_fasta(
     )
 
     return results
+
+
+def batch_align_fasta(
+    reference: str,
+    fasta_path: str,
+    match_score: int = 2,
+    mismatch_score: int = -1,
+    gap_penalty: int = -2,
+) -> List[BatchAlignmentResult]:
+    """Parse a FASTA file and align every sequence against a reference."""
+
+    sequences = parse_fasta(fasta_path)
+
+    return batch_align_sequences(
+        reference=reference,
+        sequences=sequences,
+        match_score=match_score,
+        mismatch_score=mismatch_score,
+        gap_penalty=gap_penalty,
+    )

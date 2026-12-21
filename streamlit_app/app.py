@@ -1,6 +1,7 @@
 
 import sys
 import time
+import tempfile
 from pathlib import Path
 
 import streamlit as st
@@ -12,7 +13,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.alignment import smith_waterman
-from src.batch_alignment import BatchAlignmentResult, batch_align_fasta
+from src.batch_alignment import batch_align_sequences
 from src.fasta_parser import parse_fasta
 from src.sequence_validation import validate_dna_sequence
 
@@ -36,13 +37,13 @@ st.info(
     "The GPU implementation remains available in compatible local environments."
 )
 
+MAX_MATRIX_CELLS = 2_000_000
+
 mode = st.radio(
     "Select Alignment Mode",
     ["Single Alignment", "Batch FASTA Alignment"],
     horizontal=True,
 )
-
-MAX_MATRIX_CELLS = 2_000_000
 
 
 if mode == "Single Alignment":
@@ -154,17 +155,12 @@ elif mode == "Batch FASTA Alignment":
 
     if uploaded_file is not None:
 
+        fasta_path = None
+
         try:
             fasta_content = uploaded_file.getvalue().decode("utf-8")
 
-            temporary_file = (
-                Path(st.session_state.get("batch_temp_dir", "."))
-                / "geneweaver_uploaded.fasta"
-            )
-
-            # Use a temporary file for the existing FASTA parser.
-            import tempfile
-
+            # Create a temporary FASTA file for parsing.
             with tempfile.NamedTemporaryFile(
                 mode="w",
                 encoding="utf-8",
@@ -172,15 +168,31 @@ elif mode == "Batch FASTA Alignment":
                 delete=False,
             ) as fasta_file:
                 fasta_file.write(fasta_content)
-                fasta_path = fasta_file.name
+                fasta_path = Path(fasta_file.name)
 
-            sequences = parse_fasta(fasta_path)
-
-            sequence_ids = list(sequences.keys())
+            # Parse the FASTA file only once.
+            sequences = parse_fasta(str(fasta_path))
 
             st.success(
                 f"Successfully loaded {len(sequences)} FASTA sequences."
             )
+
+        except (ValueError, TypeError, UnicodeDecodeError) as error:
+            st.error(str(error))
+            sequences = None
+
+        except Exception as error:
+            st.error(f"FASTA processing failed: {error}")
+            sequences = None
+
+        finally:
+            # Remove the temporary file even if parsing fails.
+            if fasta_path is not None:
+                fasta_path.unlink(missing_ok=True)
+
+        if sequences:
+
+            sequence_ids = list(sequences.keys())
 
             reference_id = st.selectbox(
                 "Select Reference Sequence",
@@ -194,13 +206,13 @@ elif mode == "Batch FASTA Alignment":
 
             if st.button("Run Batch Alignment", type="primary"):
 
-                query_ids = [
-                    sequence_id
-                    for sequence_id in sequence_ids
+                query_sequences = {
+                    sequence_id: sequence
+                    for sequence_id, sequence in sequences.items()
                     if sequence_id != reference_id
-                ]
+                }
 
-                if not query_ids:
+                if not query_sequences:
                     st.warning(
                         "The FASTA file must contain at least "
                         "two sequences for batch alignment."
@@ -209,9 +221,9 @@ elif mode == "Batch FASTA Alignment":
 
                 oversized = [
                     sequence_id
-                    for sequence_id in query_ids
+                    for sequence_id, sequence in query_sequences.items()
                     if (
-                        (len(sequences[sequence_id]) + 1)
+                        (len(sequence) + 1)
                         * (len(reference) + 1)
                         > MAX_MATRIX_CELLS
                     )
@@ -225,69 +237,63 @@ elif mode == "Batch FASTA Alignment":
                     )
                     st.stop()
 
-                start_time = time.perf_counter()
+                try:
+                    start_time = time.perf_counter()
 
-                results = batch_align_fasta(
-                    reference=reference,
-                    fasta_path=fasta_path,
-                )
+                    results = batch_align_sequences(
+                        reference=reference,
+                        sequences=query_sequences,
+                    )
 
-                results = [
-                    result
-                    for result in results
-                    if result.sequence_id != reference_id
-                ]
+                    execution_time = time.perf_counter() - start_time
 
-                execution_time = time.perf_counter() - start_time
+                    st.success(
+                        "Batch alignment completed successfully!"
+                    )
 
-                st.success("Batch alignment completed successfully!")
+                    st.subheader("Batch Alignment Results")
 
-                st.subheader("Batch Alignment Results")
+                    metric1, metric2, metric3 = st.columns(3)
 
-                metric1, metric2, metric3 = st.columns(3)
+                    metric1.metric("Sequences Aligned", len(results))
+                    metric2.metric(
+                        "Best Alignment Score",
+                        results[0].alignment.score,
+                    )
+                    metric3.metric(
+                        "Execution Time",
+                        f"{execution_time * 1000:.3f} ms",
+                    )
 
-                metric1.metric("Sequences Aligned", len(results))
-                metric2.metric(
-                    "Best Alignment Score",
-                    results[0].alignment.score,
-                )
-                metric3.metric(
-                    "Execution Time",
-                    f"{execution_time * 1000:.3f} ms",
-                )
+                    for rank, item in enumerate(results, start=1):
 
-                for rank, item in enumerate(results, start=1):
+                        with st.expander(
+                            f"#{rank} {item.sequence_id} "
+                            f"— Score: {item.alignment.score}"
+                        ):
 
-                    with st.expander(
-                        f"#{rank} {item.sequence_id} "
-                        f"— Score: {item.alignment.score}"
-                    ):
+                            st.write("**Aligned Query**")
+                            st.code(item.alignment.aligned_query)
 
-                        st.write("**Aligned Query**")
-                        st.code(item.alignment.aligned_query)
+                            st.write("**Aligned Reference**")
+                            st.code(item.alignment.aligned_reference)
 
-                        st.write("**Aligned Reference**")
-                        st.code(item.alignment.aligned_reference)
+                            st.write(
+                                f"Query positions: "
+                                f"{item.alignment.query_start} – "
+                                f"{item.alignment.query_end}"
+                            )
 
-                        st.write(
-                            f"Query positions: "
-                            f"{item.alignment.query_start} – "
-                            f"{item.alignment.query_end}"
-                        )
+                            st.write(
+                                f"Reference positions: "
+                                f"{item.alignment.reference_start} – "
+                                f"{item.alignment.reference_end}"
+                            )
 
-                        st.write(
-                            f"Reference positions: "
-                            f"{item.alignment.reference_start} – "
-                            f"{item.alignment.reference_end}"
-                        )
+                    st.caption("Execution backend: CPU (Numba)")
 
-                st.caption("Execution backend: CPU (Numba)")
-
-        except (ValueError, TypeError, UnicodeDecodeError) as error:
-            st.error(str(error))
-
-        except Exception as error:
-            st.error(f"Batch alignment failed: {error}")
+                except Exception as error:
+                    st.error(f"Batch alignment failed: {error}")
 
 
 st.divider()
