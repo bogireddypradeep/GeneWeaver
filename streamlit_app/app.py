@@ -16,6 +16,7 @@ from src.alignment import smith_waterman
 from src.batch_alignment import batch_align_sequences
 from src.fasta_parser import parse_fasta
 from src.sequence_validation import validate_dna_sequence
+from src.alignment_visualization import classify_alignment_columns
 
 
 st.set_page_config(
@@ -38,6 +39,81 @@ st.info(
 )
 
 MAX_MATRIX_CELLS = 2_000_000
+
+
+def display_alignment_visualization(aligned_query, aligned_reference):
+    """Display DNA alignment with colored matches, mismatches and gaps."""
+
+    columns = classify_alignment_columns(
+        aligned_query,
+        aligned_reference,
+    )
+
+    colors = {
+        "match": "#16a34a",
+        "mismatch": "#dc2626",
+        "gap": "#d97706",
+    }
+
+    query_html = ""
+    reference_html = ""
+    marker_html = ""
+
+    for column in columns:
+        color = colors[column["status"]]
+
+        query_html += (
+            f'<span style="color:{color};font-weight:bold;">'
+            f'{column["query"]}</span>'
+        )
+
+        reference_html += (
+            f'<span style="color:{color};font-weight:bold;">'
+            f'{column["reference"]}</span>'
+        )
+
+        marker = (
+            "|"
+            if column["status"] == "match"
+            else " "
+        )
+
+        marker_html += (
+            f'<span style="color:{color};">{marker}</span>'
+        )
+
+    st.markdown("**Color-coded DNA Alignment**")
+
+    st.markdown(
+        f"""
+        <div style="
+            font-family: monospace;
+            font-size: 15px;
+            line-height: 1.8;
+            overflow-x: auto;
+            white-space: pre;
+        ">
+        Reference: {reference_html}<br>
+        &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
+        {marker_html}<br>
+        Query:&nbsp;&nbsp;&nbsp; {query_html}
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    st.markdown(
+    """
+    <div style="font-size: 14px;">
+        <span style="color: #16a34a;">● Green = Match</span>
+        &nbsp; | &nbsp;
+        <span style="color: #dc2626;">● Red = Mismatch</span>
+        &nbsp; | &nbsp;
+        <span style="color: #d97706;">● Orange = Gap</span>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 
 mode = st.radio(
     "Select Alignment Mode",
@@ -113,8 +189,13 @@ if mode == "Single Alignment":
             st.write("**Aligned Query**")
             st.code(result.aligned_query)
 
+            display_alignment_visualization(
+            result.aligned_query,
+            result.aligned_reference,)
+
             st.write("**Aligned Reference**")
             st.code(result.aligned_reference)
+
 
             st.write("**Alignment Positions**")
             st.write(
@@ -277,6 +358,11 @@ elif mode == "Batch FASTA Alignment":
 
                             st.write("**Aligned Reference**")
                             st.code(item.alignment.aligned_reference)
+
+                            display_alignment_visualization(
+                                item.alignment.aligned_query,
+                                item.alignment.aligned_reference,
+                            )
 
                             st.write(
                                 f"Query positions: "
