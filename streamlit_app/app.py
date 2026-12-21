@@ -1,16 +1,19 @@
+
 import sys
 import time
 from pathlib import Path
 
 import streamlit as st
 
-# Allow the app to import GeneWeaver modules from the project root.
+# Allow imports from the project root.
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.alignment import smith_waterman
+from src.batch_alignment import BatchAlignmentResult, batch_align_fasta
+from src.fasta_parser import parse_fasta
 from src.sequence_validation import validate_dna_sequence
 
 
@@ -24,7 +27,8 @@ st.title("🧬 GeneWeaver")
 st.subheader("GPU-Accelerated CRISPR Alignment Engine")
 
 st.write(
-    "Align two DNA sequences using the Smith–Waterman local alignment algorithm."
+    "Align DNA sequences using the Smith-Waterman "
+    "local alignment algorithm."
 )
 
 st.info(
@@ -32,86 +36,258 @@ st.info(
     "The GPU implementation remains available in compatible local environments."
 )
 
-col1, col2 = st.columns(2)
-
-with col1:
-    query_input = st.text_area(
-        "Query DNA Sequence",
-        value="ACGTACGT",
-        height=150,
-    )
-
-with col2:
-    reference_input = st.text_area(
-        "Reference DNA Sequence",
-        value="ACGTTCGT",
-        height=150,
-    )
-
-st.caption(
-    "Supported DNA symbols: A, C, G, T and IUPAC ambiguity codes."
+mode = st.radio(
+    "Select Alignment Mode",
+    ["Single Alignment", "Batch FASTA Alignment"],
+    horizontal=True,
 )
 
-if st.button("Run DNA Alignment", type="primary"):
+MAX_MATRIX_CELLS = 2_000_000
 
-    try:
-        query = validate_dna_sequence(query_input, "Query sequence")
-        reference = validate_dna_sequence(
-            reference_input,
-            "Reference sequence",
+
+if mode == "Single Alignment":
+
+    st.subheader("Single DNA Alignment")
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        query_input = st.text_area(
+            "Query DNA Sequence",
+            value="ACGTACGT",
+            height=150,
         )
 
-        matrix_cells = (len(query) + 1) * (len(reference) + 1)
+    with col2:
+        reference_input = st.text_area(
+            "Reference DNA Sequence",
+            value="ACGTTCGT",
+            height=150,
+        )
 
-        if matrix_cells > 2_000_000:
-            st.error(
-                "Sequences are too large for the public demo. "
-                "Please use shorter sequences."
+    st.caption(
+        "Supported symbols: A, C, G, T and IUPAC ambiguity codes."
+    )
+
+    if st.button("Run DNA Alignment", type="primary"):
+
+        try:
+            query = validate_dna_sequence(
+                query_input,
+                "Query sequence",
             )
-            st.stop()
 
-        start_time = time.perf_counter()
+            reference = validate_dna_sequence(
+                reference_input,
+                "Reference sequence",
+            )
 
-        result = smith_waterman(query, reference)
+            matrix_cells = (
+                (len(query) + 1) * (len(reference) + 1)
+            )
 
-        execution_time = time.perf_counter() - start_time
+            if matrix_cells > MAX_MATRIX_CELLS:
+                st.error(
+                    "Sequences are too large for the public demo. "
+                    "Please use shorter sequences."
+                )
+                st.stop()
 
-        st.success("Alignment completed successfully!")
+            start_time = time.perf_counter()
 
-        st.subheader("Alignment Results")
+            result = smith_waterman(query, reference)
 
-        metric1, metric2, metric3 = st.columns(3)
+            execution_time = time.perf_counter() - start_time
 
-        metric1.metric("Alignment Score", result.score)
-        metric2.metric("Query Length", len(query))
-        metric3.metric("Reference Length", len(reference))
+            st.success("Alignment completed successfully!")
 
-        st.write("**Aligned Query**")
-        st.code(result.aligned_query)
+            st.subheader("Alignment Results")
 
-        st.write("**Aligned Reference**")
-        st.code(result.aligned_reference)
+            metric1, metric2, metric3 = st.columns(3)
 
-        st.write("**Alignment Positions**")
-        st.write(
-            f"Query: {result.query_start} – {result.query_end}"
-        )
-        st.write(
-            f"Reference: {result.reference_start} – "
-            f"{result.reference_end}"
-        )
+            metric1.metric("Alignment Score", result.score)
+            metric2.metric("Query Length", len(query))
+            metric3.metric("Reference Length", len(reference))
 
-        st.write(
-            f"**Execution Time:** {execution_time * 1000:.3f} ms"
-        )
+            st.write("**Aligned Query**")
+            st.code(result.aligned_query)
 
-        st.caption("Execution backend: CPU (Numba)")
+            st.write("**Aligned Reference**")
+            st.code(result.aligned_reference)
 
-    except (ValueError, TypeError) as error:
-        st.error(str(error))
+            st.write("**Alignment Positions**")
+            st.write(
+                f"Query: {result.query_start} – {result.query_end}"
+            )
+            st.write(
+                f"Reference: {result.reference_start} – "
+                f"{result.reference_end}"
+            )
 
-    except Exception as error:
-        st.error(f"Alignment failed: {error}")
+            st.write(
+                f"**Execution Time:** "
+                f"{execution_time * 1000:.3f} ms"
+            )
+
+            st.caption("Execution backend: CPU (Numba)")
+
+        except (ValueError, TypeError) as error:
+            st.error(str(error))
+
+        except Exception as error:
+            st.error(f"Alignment failed: {error}")
+
+
+elif mode == "Batch FASTA Alignment":
+
+    st.subheader("Batch FASTA Alignment")
+
+    st.write(
+        "Upload a FASTA file containing multiple DNA sequences. "
+        "Choose one sequence as the reference for alignment."
+    )
+
+    uploaded_file = st.file_uploader(
+        "Upload FASTA file",
+        type=["fasta", "fa", "fna"],
+    )
+
+    if uploaded_file is not None:
+
+        try:
+            fasta_content = uploaded_file.getvalue().decode("utf-8")
+
+            temporary_file = (
+                Path(st.session_state.get("batch_temp_dir", "."))
+                / "geneweaver_uploaded.fasta"
+            )
+
+            # Use a temporary file for the existing FASTA parser.
+            import tempfile
+
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                suffix=".fasta",
+                delete=False,
+            ) as fasta_file:
+                fasta_file.write(fasta_content)
+                fasta_path = fasta_file.name
+
+            sequences = parse_fasta(fasta_path)
+
+            sequence_ids = list(sequences.keys())
+
+            st.success(
+                f"Successfully loaded {len(sequences)} FASTA sequences."
+            )
+
+            reference_id = st.selectbox(
+                "Select Reference Sequence",
+                sequence_ids,
+            )
+
+            reference = sequences[reference_id]
+
+            st.write(f"**Reference ID:** {reference_id}")
+            st.write(f"**Reference Length:** {len(reference)} bases")
+
+            if st.button("Run Batch Alignment", type="primary"):
+
+                query_ids = [
+                    sequence_id
+                    for sequence_id in sequence_ids
+                    if sequence_id != reference_id
+                ]
+
+                if not query_ids:
+                    st.warning(
+                        "The FASTA file must contain at least "
+                        "two sequences for batch alignment."
+                    )
+                    st.stop()
+
+                oversized = [
+                    sequence_id
+                    for sequence_id in query_ids
+                    if (
+                        (len(sequences[sequence_id]) + 1)
+                        * (len(reference) + 1)
+                        > MAX_MATRIX_CELLS
+                    )
+                ]
+
+                if oversized:
+                    st.error(
+                        "Some alignments exceed the public demo "
+                        "size limit: "
+                        + ", ".join(oversized)
+                    )
+                    st.stop()
+
+                start_time = time.perf_counter()
+
+                results = batch_align_fasta(
+                    reference=reference,
+                    fasta_path=fasta_path,
+                )
+
+                results = [
+                    result
+                    for result in results
+                    if result.sequence_id != reference_id
+                ]
+
+                execution_time = time.perf_counter() - start_time
+
+                st.success("Batch alignment completed successfully!")
+
+                st.subheader("Batch Alignment Results")
+
+                metric1, metric2, metric3 = st.columns(3)
+
+                metric1.metric("Sequences Aligned", len(results))
+                metric2.metric(
+                    "Best Alignment Score",
+                    results[0].alignment.score,
+                )
+                metric3.metric(
+                    "Execution Time",
+                    f"{execution_time * 1000:.3f} ms",
+                )
+
+                for rank, item in enumerate(results, start=1):
+
+                    with st.expander(
+                        f"#{rank} {item.sequence_id} "
+                        f"— Score: {item.alignment.score}"
+                    ):
+
+                        st.write("**Aligned Query**")
+                        st.code(item.alignment.aligned_query)
+
+                        st.write("**Aligned Reference**")
+                        st.code(item.alignment.aligned_reference)
+
+                        st.write(
+                            f"Query positions: "
+                            f"{item.alignment.query_start} – "
+                            f"{item.alignment.query_end}"
+                        )
+
+                        st.write(
+                            f"Reference positions: "
+                            f"{item.alignment.reference_start} – "
+                            f"{item.alignment.reference_end}"
+                        )
+
+                st.caption("Execution backend: CPU (Numba)")
+
+        except (ValueError, TypeError, UnicodeDecodeError) as error:
+            st.error(str(error))
+
+        except Exception as error:
+            st.error(f"Batch alignment failed: {error}")
 
 
 st.divider()
