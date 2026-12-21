@@ -2,21 +2,42 @@
 """
 GeneWeaver - Automatic CPU/GPU Smith-Waterman Dispatcher.
 
-Selects CPU or experimental GPU 16x32 alignment using:
-- Alignment matrix size
-- Length of the shorter sequence
-
-The thresholds are provisional and based on Day 16
-benchmarks on Intel Iris Xe hardware.
+GPU support is optional for public CPU deployments.
+The GPU module is imported only when GPU execution is requested.
 """
 
 from src.alignment import AlignmentResult, smith_waterman
-from src.gpu_alignment_tiled_32 import smith_waterman_gpu_tiled_32
 
 
-# Conservative GPU dispatch thresholds.
 GPU_32_MIN_CELLS = 25_000_000
 GPU_32_MIN_SHORTER_SEQUENCE = 2_500
+
+
+def smith_waterman_gpu_tiled_32(
+    query: str,
+    reference: str,
+    match_score: int = 2,
+    mismatch_score: int = -1,
+    gap_penalty: int = -2,
+) -> AlignmentResult:
+    """
+    Lazy wrapper for the GPU implementation.
+
+    Keeps the GPU function available for testing and mocking
+    without importing pyopencl during application startup.
+    """
+
+    from src.gpu_alignment_tiled_32 import (
+        smith_waterman_gpu_tiled_32 as gpu_function,
+    )
+
+    return gpu_function(
+        query,
+        reference,
+        match_score,
+        mismatch_score,
+        gap_penalty,
+    )
 
 
 def smith_waterman_auto(
@@ -26,18 +47,7 @@ def smith_waterman_auto(
     mismatch_score: int = -1,
     gap_penalty: int = -2,
 ) -> AlignmentResult:
-    """
-    Automatically select CPU or GPU 16x32 alignment.
-
-    Use the CPU when:
-    - The alignment matrix is below the cell threshold.
-    - The shorter sequence is below the minimum length.
-
-    Otherwise, attempt GPU alignment.
-
-    If GPU initialization or execution fails with RuntimeError,
-    fall back to the CPU implementation.
-    """
+    """Automatically select CPU or GPU alignment."""
 
     matrix_cells = (
         (len(query) + 1) * (len(reference) + 1)
@@ -71,7 +81,7 @@ def smith_waterman_auto(
             gap_penalty,
         )
 
-    except RuntimeError:
+    except (ImportError, RuntimeError):
         return smith_waterman(
             query,
             reference,
