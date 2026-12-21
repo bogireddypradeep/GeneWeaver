@@ -12,6 +12,12 @@ https://geneweaver-aapxftqflbeqzji6mjhhot.streamlit.app
 
 The public Streamlit deployment provides DNA sequence alignment using the CPU (Numba) backend. GPU acceleration remains available in compatible local environments.
 
+## Alignment Results
+
+The following screenshot demonstrates a successful DNA sequence alignment using GeneWeaver.
+
+![GeneWeaver Alignment Results](docs/images/geneweaver_alignment_results.png)
+
 ## Features
 
 - Smith–Waterman local DNA sequence alignment.
