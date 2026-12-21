@@ -57,7 +57,7 @@ Each sequence pair was generated deterministically using random DNA bases and a 
 
 The following table presents the measured execution times in milliseconds.
 
-| Sequence shape | AUTO backend | CPU | GPU | AUTO |
+| Sequence shape | AUTO backend | CPU (ms) | GPU (ms) | AUTO (ms) |
 |---|---|---:|---:|---:|
 | 100 × 100 | CPU | 0.287 | 5.995 | 0.218 |
 | 500 × 500 | CPU | 2.783 | 16.590 | 3.209 |
